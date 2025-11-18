@@ -1,0 +1,319 @@
+
+### Basic Setup (Always Start Here)
+
+```js
+import Redis from 'ioredis';
+
+const redis = new Redis(process.env.REDIS_URL);                    // For normal commands
+const redisSub = new Redis(process.env.REDIS_URL);                 // For listening (Pub/Sub)
+
+// Test connection
+console.log(await redis.ping()); // → "PONG" = Redis is alive!
+```
+
+---
+
+### 1. SET — Store any data (most basic command)
+
+**Use when**: You want to save username, settings, JSON, flags, etc.
+
+```js
+// Simple string
+await redis.set('app:name', 'Hackathon 2025');
+
+// Save user object as JSON
+await redis.set('user:123', JSON.stringify({
+  name: 'Alice',
+  email: 'alice@example.com',
+  joined: '2025-11-18'
+}));
+
+// Auto-expire after 10 minutes
+await redis.set('temp:code', 'ABC123', 'EX', 600);
+```
+
+---
+
+### 2. GET — Read stored data
+
+```js
+const appName = await redis.get('app:name');                    // → "Hackathon 2025"
+const userJson = await redis.get('user:123');
+const user = userJson ? JSON.parse(userJson) : null;
+
+console.log(user?.name); // → Alice
+```
+
+---
+
+### 3. DEL — Delete a key forever
+
+**Use when**: Clean up after sending email, reset counter, remove session
+
+```js
+await redis.del('dedupe:welcome:123');      // Remove flag
+await redis.del('rate:login:456');          // Reset rate limit
+await redis.del('temp:code');               // Manual cleanup
+```
+
+---
+
+### 4. EXISTS — Check if something was already done
+
+```js
+if (await redis.exists('welcome-gift:789')) {
+  console.log('Already gave welcome gift!');
+  return;
+}
+// → Safe to give gift now
+```
+
+---
+
+### 5. EXPIRE — Auto-delete after X seconds
+
+**Use when**: Sessions, rate limits, temporary codes
+
+```js
+await redis.set('verification:12345', '6789', 'EX', 300);  // 5-minute code
+await redis.expire('session:abc123', 1800);               // 30-minute session
+```
+
+---
+
+### 6. TTL — See how many seconds left
+
+```js
+const secondsLeft = await redis.ttl('verification:12345');
+console.log(`Code expires in ${secondsLeft} seconds`);
+```
+
+---
+
+### 7. INCR — Atomic counter +1 (super safe)
+
+**Use when**: Count visits, likes, attempts
+
+```js
+const totalVisits = await redis.incr('stats:visits');
+console.log(`Visitor #${totalVisits}`);
+
+const likes = await redis.incr('post:100:likes');
+```
+
+---
+
+### 8. INCRBY — Add any number
+
+```js
+await redis.incrby('coins:user:123', 50);     // +50 coins
+await redis.incrby('score:user:123', 200);    // +200 points
+```
+
+---
+
+### 9. SET + NX + EX → The #1 Deduplication Pattern (MOST IMPORTANT!)
+
+**Use when**: Send welcome email, give signup bonus, process webhook — only ONCE
+
+```js
+const key = `welcome-bonus:${userId}`;
+
+const result = await redis.set(key, 'given', 'EX', 86400 * 30, 'NX');
+// EX = expire in 30 days
+// NX = only set if key does NOT exist
+
+if (!result) {
+  console.log('User already got welcome bonus!');
+  return;
+}
+
+// Safe to give bonus
+await giveCoins(userId, 1000);
+await sendEmail(user.email, 'Welcome!');
+
+// Optional: clean up early if you want to allow again later
+// await redis.del(key);
+```
+
+---
+
+### 10. ZADD — Add player to leaderboard (first time)
+
+```js
+const LB = 'hackathon:2025:leaderboard';
+
+await redis.zadd(LB, 500, 'user:1:Alice');
+await redis.zadd(LB, 800, 'user:2:Bob');
+await redis.zadd(LB, 1200, 'user:3:Charlie');
+```
+
+---
+
+### 11. ZINCRBY — Give points (this is how live leaderboards work!)
+
+```js
+// User completed a challenge → +150 points
+await redis.zincrby(LB, 150, 'user:1:Alice');  // Alice now has 650
+
+// User submitted project → +500 points
+await redis.zincrby(LB, 500, 'user:2:Bob');    // Bob now has 1300
+```
+
+---
+
+### 12. ZREVRANGE — Get Top 10 with scores (show leaderboard)
+
+```js
+const raw = await redis.zrevrange(LB, 0, 9, 'WITHSCORES');
+// Example result:
+// ['user:3:Charlie', '2200', 'user:2:Bob', '1800', 'user:1:Alice', '1650', ...]
+
+const leaderboard = [];
+for (let i = 0; i < raw.length; i += 2) {
+  const member = raw[i];                    // "user:1:Alice"
+  const score = Number(raw[i + 1]);
+
+  const [_, userId, name] = member.split(':');
+
+  leaderboard.push({
+    rank: i / 2 + 1,
+    userId,
+    name,
+    score
+  });
+}
+
+console.log(leaderboard);
+/*
+[
+  { rank: 1, userId: '3', name: 'Charlie', score: 2200 },
+  { rank: 2, userId: '2', name: 'Bob',      score: 1800 },
+  ...
+]
+*/
+```
+
+---
+
+### 13. ZREVRANK — Show user's current rank
+
+```js
+const member = 'user:1:Alice';
+const rank0 = await redis.zrevrank(LB, member);  // 0 = 1st place
+const rank = rank0 === null ? 'Unranked' : rank0 + 1;
+
+console.log(`Alice is currently #${rank}`);
+```
+
+---
+
+### 14. ZSCORE — Show user's current score
+
+```js
+const score = await redis.zscore(LB, 'user:1:Alice');
+console.log(`Alice has ${score} points`);
+```
+
+---
+
+### 15. PUBLISH — Send real-time update to all users
+
+**Use when**: Someone earned points → update everyone's screen instantly
+
+```js
+await redis.zincrby(LB, 100, 'user:1:Alice');
+
+await redis.publish('leaderboard:update', JSON.stringify({
+  type: 'points_earned',
+  userId: '1',
+  name: 'Alice',
+  pointsAdded: 100,
+  newScore: 1750,
+  message: 'Alice just completed the bonus challenge!'
+}));
+```
+
+---
+
+### 16. SUBSCRIBE — Listen for live updates (run once on server start)
+
+```js
+redisSub.subscribe('leaderboard:update');
+
+redisSub.on('message', (channel, message) => {
+  console.log('Live update:', message);
+  
+  // Send to all connected browsers via Socket.IO
+  io.emit('leaderboard:update', JSON.parse(message));
+});
+```
+
+---
+
+### 17. Full Working Rate Limiter (10 requests per minute)
+
+```js
+async function checkRateLimit(userId) {
+  const key = `rate:${userId}`;
+  const count = await redis.incr(key);
+
+  if (count === 1) {
+    await redis.expire(key, 60);  // first request → start 60-second window
+  }
+
+  if (count > 10) {
+    const ttl = await redis.ttl(key);
+    return { allowed: false, retryAfter: ttl };
+  }
+
+  return { allowed: true };
+}
+
+// Usage
+const rate = await checkRateLimit(userId);
+if (!rate.allowed) {
+  res.status(429).json({ error: `Too many requests! Try again in ${rate.retryAfter}s` });
+}
+```
+
+---
+
+### 18. Weekly Leaderboard (Auto Reset Every Monday)
+
+```js
+const weeklyKey = 'leaderboard:weekly:2025-w47';
+
+const now = new Date();
+if (now.getDay() === 1 && now.getHours() === 0) {  // Monday 00:00
+  await redis.del(weeklyKey);
+  await redis.publish('leaderboard:reset', 'New week started!');
+}
+
+// Then use weeklyKey same as normal leaderboard
+await redis.zincrby(weeklyKey, points, `${userId}:${name}`);
+```
+
+---
+
+### 19. KEYS — Find all keys matching pattern (use only in dev!)
+
+```js
+const allUsers = await redis.keys('user:*');
+const allRates = await redis.keys('rate:*');
+const dedupes = await redis.keys('welcome-bonus:*');
+
+console.log('Active rate limits:', allRates);
+```
+
+---
+
+### 20. FLUSHDB — Delete EVERYTHING (dangerous!)
+
+```js
+// Only in development or end of hackathon
+await redis.flushdb();
+console.log('All data cleared!');
+```
+
+---

@@ -1,0 +1,183 @@
+### 1. LPUSH + RPOP → Job Queue / Background Tasks
+Perfect for sending emails, processing uploads, webhooks, etc.
+
+```js
+// Producer — add job to queue
+await redis.lpush('queue:emails', JSON.stringify({
+  to: 'alice@example.com',
+  subject: 'Welcome!',
+  template: 'welcome'
+}));
+
+await redis.lpush('queue:webhooks', JSON.stringify({
+  event: 'user.signup',
+  userId: 123
+}));
+```
+
+```js
+// Worker — process jobs (run in background)
+while (true) {
+  const jobJson = await redis.brpop('queue:emails', 0);  // waits forever
+  const job = JSON.parse(jobJson[1]);
+  
+  await sendEmail(job.to, job.subject, job.template);
+  console.log('Email sent!');
+}
+```
+
+**Bonus commands for queues**:
+- `BRPOP key timeout` → blocking pop (best for workers)
+- `LLEN key` → how many jobs waiting?
+  ```js
+  const queueSize = await redis.llen('queue:emails');
+  ```
+
+### 2. HSET / HGET → Store objects beautifully (better than JSON strings!)
+
+Instead of `SET user:123 "{json}"`, do this:
+
+```js
+await redis.hset('user:123', {
+  name: 'Alice',
+  email: 'alice@example.com',
+  points: '1850',
+  joined: '2025-11-18',
+  isPremium: 'true'
+});
+
+// Read one field
+const name = await redis.hget('user:123', 'name');
+const points = await redis.hincrby('user:123', 'points', 50);  // +50!
+
+// Get all fields
+const user = await redis.hgetall('user:123');
+console.log(user); 
+// → { name: 'Alice', email: '...', points: '1900', ... }
+```
+
+### 3. SADD / SMEMBERS → Unique lists (e.g., who voted, who joined)
+
+```js
+// Track who voted on a project
+await redis.sadd('votes:project:99', userId);
+await redis.sadd('votes:project:99', userId);  // ignored → no duplicates!
+
+// Check if user already voted
+const alreadyVoted = await redis.sismember('votes:project:99', userId);
+
+// Get all voters
+const voters = await redis.smembers('votes:project:99');
+```
+
+### 4. GEOADD + GEODIST → Location-based features (nearby users, events)
+
+```js
+// Add hackathon locations
+await redis.geoadd('hackathon:locations', {
+  'Bangalore': [77.5946, 12.9716],
+  'Delhi': [77.1025, 28.7041],
+  'Mumbai': [72.8777, 19.0760]
+});
+
+// Find events within 100km of user
+const nearby = await redis.georadius('hackathon:locations', 77.5946, 12.9716, 100, 'km');
+```
+
+### 5. BITFIELD → Crazy efficient counters (millions of users in KB)
+
+Track daily logins for millions of users with almost zero memory:
+
+```js
+// User 123 logs in on day 1, day 3, day 7
+await redis.bitfield('login:2025:user:123', 
+  'SET', 'u1', '#0', 1,   // day 0 = logged in
+  'SET', 'u1', '#2', 1,   // day 2 = logged in
+  'SET', 'u1', '#6', 1    // day 6 = logged in
+);
+```
+
+### 6. PFADD + PFCOUNT → HyperLogLog → Count unique visitors (99.9% accurate, tiny memory)
+
+```js
+// Track unique daily visitors (even 10M+ uses < 12KB!)
+await redis.pfadd('unique:2025-11-18', userId, userId2, userId3);
+
+const uniqueToday = await redis.pfcount('unique:2025-11-18');
+console.log(`Unique visitors today: ${uniqueToday}`);
+```
+
+### 7. EXPIREAT + Timestamp → Precise weekly/monthly resets
+
+```js
+// Reset leaderboard every Monday at 00:00 UTC
+const nextMonday = new Date('2025-11-24T00:00:00Z');
+await redis.expireat('weekly:leaderboard', Math.floor(nextMonday / 1000));
+```
+
+### 8. SCAN → Safe alternative to KEYS (use in production!)
+
+`KEYS *` freezes Redis with big data → use `SCAN` instead:
+
+```js
+let cursor = '0';
+const pattern = 'rate:*';
+
+do {
+  const result = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+  cursor = result[0];
+  const keys = result[1];
+  
+  for (const key of keys) {
+    console.log('Found rate key:', key);
+    // await redis.del(key); // clean old rate limits
+  }
+} while (cursor !== '0');
+```
+
+### 9. MSET / MGET → Set/get many keys at once (faster!)
+
+```js
+await redis.mset({
+  'user:1:name': 'Alice',
+  'user:1:score': '1900',
+  'user:2:name': 'Bob',
+  'user:2:score': '2100'
+});
+
+const values = await redis.mget('user:1:name', 'user:1:score');
+console.log(values); // → ['Alice', '1900']
+```
+
+### 10. PIPELINE → Speed up 1000x (do many commands in one network call)
+
+```js
+const pipeline = redis.pipeline();
+
+for (let i = 0; i < 1000; i++) {
+  pipeline.zincrby('leaderboard', 1, `user:${i}`);
+}
+
+await pipeline.exec();  // 1 network call instead of 1000 → blazing fast!
+```
+
+### Bonus: Real Production Patterns You’ll Love
+
+#### Daily Active Users (DAU)
+```js
+await redis.pfadd(`daily:${today}`, userId);
+await redis.expire(`daily:${today}`, 86400 * 7); // keep 7 days
+```
+
+#### Login Streak
+```js
+const today = Math.floor(Date.now() / 86400000);
+await redis.set(`streak:${userId}`, today, 'EX', 86400 * 2, 'NX');
+```
+
+#### Top Active Users (last 24h)
+```js
+await redis.zincrby('active:last24h', 1, userId);
+await redis.expire('active:last24h', 86400);
+const topActive = await redis.zrevrange('active:last24h', 0, 9, 'WITHSCORES');
+```
